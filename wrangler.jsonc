@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hachidai-myouou-gomaku",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-24",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "hachidai-gomaku-32",
+      "database_id": "1e7eafc7-cd2c-486d-a494-21eacf8c6d3c"
+    }
+  ]
+}

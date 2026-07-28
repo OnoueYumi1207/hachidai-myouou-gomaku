@@ -1,0 +1,16 @@
+{
+  "name": "hachidai-gomaku-32",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --persist-to .wrangler/state",
+    "db:apply": "wrangler d1 migrations apply hachidai-gomaku-32 --local --persist-to .wrangler/state",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260724.1",
+    "typescript": "^5.9.2",
+    "wrangler": "^4.114.0"
+  }
+}

@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS external_texts (
+  item_key TEXT PRIMARY KEY,
+  value TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

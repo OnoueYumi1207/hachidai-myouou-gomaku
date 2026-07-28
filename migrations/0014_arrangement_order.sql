@@ -1,0 +1,9 @@
+UPDATE arrangements SET sort_order = 1 WHERE category = '道具';
+UPDATE arrangements SET sort_order = 2 WHERE category = '御神水';
+UPDATE arrangements SET sort_order = 3 WHERE category = '壇木';
+UPDATE arrangements SET sort_order = 4 WHERE category = '土';
+UPDATE arrangements SET sort_order = 5 WHERE category = 'ペットボトル';
+UPDATE arrangements SET sort_order = 6 WHERE category = 'チラシ';
+UPDATE arrangements SET sort_order = 7 WHERE category = '明王札';
+UPDATE arrangements SET sort_order = 8 WHERE category = '警察';
+UPDATE arrangements SET sort_order = 9 WHERE category = '消防';
