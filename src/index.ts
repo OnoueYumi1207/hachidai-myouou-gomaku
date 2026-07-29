@@ -1,6 +1,16 @@
 import { departments, EVENT_DAY, EVENT_NAME, externalSeiinGroups, groups, periods, PREVIOUS_DAY, type PeriodKey } from "./master";
 
-type Env = { DB: D1Database };
+type Env = { DB: D1Database; MASTERS: Fetcher; BROWSER: BrowserRun };
+
+type Fellowship = {
+  id: number;
+  code: string;
+  name: string;
+  short_name: string;
+  active: number;
+  sort_order: number;
+  updated_at: string;
+};
 
 const html = String.raw;
 
@@ -14,6 +24,187 @@ function json(data: unknown, init?: ResponseInit) {
 async function readBody(request: Request) {
   return await request.json<Record<string, any>>();
 }
+
+async function createPdf(request: Request, env: Env, appPaths: Set<string>) {
+  const body = await readBody(request);
+  const path = String(body.path || "");
+  if (!appPaths.has(path)) return badRequest("PDF出力対象の画面が不正です");
+
+  const response = await env.BROWSER.quickAction("pdf", {
+    url: new URL(path, request.url).toString(),
+    emulateMediaType: "print",
+    gotoOptions: { waitUntil: "networkidle0", timeout: 60_000 },
+    pdfOptions: {
+      format: "a4",
+      printBackground: true,
+      preferCSSPageSize: true,
+      timeout: 60_000
+    }
+  });
+
+  if (!response.ok) return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-disposition", 'attachment; filename="hachidai-myouou-gomaku.pdf"');
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function badRequest(message: string) {
+  return json({ error: message }, { status: 400 });
+}
+
+function asText(value: unknown, maxLength = 200) {
+  const text = String(value || "").trim();
+  return text.length > maxLength ? text.slice(0, maxLength) : text;
+}
+
+function asNonNegativeInt(value: unknown) {
+  const n = Number(value || 0);
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+}
+
+function optionalEnum(value: unknown, allowed: readonly string[]) {
+  const text = String(value || "");
+  return allowed.includes(text) ? text : null;
+}
+
+function requiredEnum(value: unknown, allowed: readonly string[], fallback: string) {
+  const text = String(value || "");
+  return allowed.includes(text) ? text : fallback;
+}
+
+function isPeriodKey(value: unknown): value is PeriodKey {
+  return periods.some(period => period.key === value);
+}
+
+function departmentFor(key: unknown) {
+  return departments.find(dept => dept.key === key);
+}
+
+function departmentLabelForKey(key: unknown) {
+  const text = String(key || "");
+  return departmentFor(text)?.label || text.split(":").pop() || text;
+}
+
+function departmentKeyFor(period: PeriodKey, label: string) {
+  return `${period}:${label}`;
+}
+
+function isDepartmentKeyForLabel(key: unknown, label: string) {
+  return String(key || "").endsWith(`:${label}`);
+}
+
+function isParticipationOnlyRequest(request: { department_key?: unknown }) {
+  return isDepartmentKeyForLabel(request.department_key, "参加のみ");
+}
+
+function isNariRequest(request: { department_key?: unknown }) {
+  return isDepartmentKeyForLabel(request.department_key, "鳴り護摩");
+}
+
+function isUndecidedRequest(request: { department_key?: unknown }) {
+  return isDepartmentKeyForLabel(request.department_key, "未定");
+}
+
+async function denokaiExists(db: D1Database, id: number) {
+  if (!id) return false;
+  const row = await db.prepare(`SELECT id FROM denokai WHERE id = ?`).bind(id).first();
+  return !!row;
+}
+
+function isFellowship(value: unknown): value is Fellowship {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return Number.isInteger(row.id)
+    && typeof row.code === "string"
+    && typeof row.name === "string"
+    && typeof row.short_name === "string"
+    && Number.isInteger(row.active)
+    && Number.isInteger(row.sort_order)
+    && typeof row.updated_at === "string";
+}
+
+async function fetchMasterFellowships(env: Env) {
+  const response = await env.MASTERS.fetch("https://osystem-masters/api/fellowships");
+  if (!response.ok) throw new Error(`共通マスタの取得に失敗しました (${response.status})`);
+  const body = await response.json() as { fellowships?: unknown };
+  if (!Array.isArray(body.fellowships) || !body.fellowships.every(isFellowship)) {
+    throw new Error("共通マスタの応答形式が不正です");
+  }
+  return body.fellowships;
+}
+
+async function masterSyncStatus(db: D1Database) {
+  const rows = await db.prepare(`
+    SELECT id, name, master_fellowship_id, code, master_name, short_name, active, master_updated_at
+    FROM denokai
+    ORDER BY sort_order, id
+  `).all();
+  return json(rows.results || []);
+}
+
+async function syncMasterFellowships(db: D1Database, env: Env) {
+  let fellowships: Fellowship[];
+  try {
+    fellowships = await fetchMasterFellowships(env);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : "共通マスタの取得に失敗しました" }, { status: 502 });
+  }
+  const local = await db.prepare(`
+    SELECT id, master_fellowship_id
+    FROM denokai
+    WHERE master_fellowship_id IS NOT NULL
+    ORDER BY id
+  `).all();
+  const masterById = new Map(fellowships.map(row => [row.id, row]));
+  const missing = (local.results || []).filter((row: any) => !masterById.has(Number(row.master_fellowship_id)));
+  if (missing.length) return json({ error: "共通マスタに対応する伝道会が見つかりません", missing }, { status: 409 });
+
+  await db.batch((local.results || []).map((row: any) => {
+    const fellowship = masterById.get(Number(row.master_fellowship_id))!;
+    return db.prepare(`
+      UPDATE denokai
+      SET name = ?, code = ?, master_name = ?, short_name = ?, active = ?, sort_order = ?, master_updated_at = ?
+      WHERE id = ?
+    `).bind(
+      fellowship.short_name,
+      fellowship.code,
+      fellowship.name,
+      fellowship.short_name,
+      fellowship.active,
+      fellowship.sort_order,
+      fellowship.updated_at,
+      row.id
+    );
+  }));
+  return json({ ok: true, synced: (local.results || []).length });
+}
+
+const aggregationItemKeys = new Set([
+  "tokudo_target",
+  "tokudo_total",
+  "tenchi_total",
+  "hachidai_total",
+  "other_total",
+  "sangae_total",
+  "sanmi_total",
+  "nyoibou_total",
+  "myouou_fuda_target",
+  "myouou_fuda_total",
+  "shouzai_dama_target",
+  "shouzai_dama_total",
+  "fuda_target",
+  "fuda_total",
+  "water_target",
+  "water_total"
+]);
+
+const lockedAggregationTargetTotals: Record<string, string> = {
+  tokudo_target: "tokudo_total",
+  myouou_fuda_target: "myouou_fuda_total",
+  shouzai_dama_target: "shouzai_dama_total",
+  fuda_target: "fuda_total",
+  water_target: "water_total"
+};
 
 async function listParticipants(db: D1Database) {
   const rows = await db.prepare(`
@@ -34,9 +225,27 @@ async function listParticipants(db: D1Database) {
 async function saveParticipant(db: D1Database, body: Record<string, any>) {
   const id = Number(body.id || 0);
   const denokaiId = Number(body.denokai_id || 1);
-  const name = String(body.name || "").trim();
+  const name = asText(body.name, 100);
   const executiveCommittee = body.executive_committee ? 1 : 0;
-  if (!name) return json({ error: "氏名を入力してください" }, { status: 400 });
+  if (!name) return badRequest("氏名を入力してください");
+  if (!await denokaiExists(db, denokaiId)) return badRequest("伝道会が見つかりません");
+  if (id) {
+    const existing = await db.prepare(`SELECT id FROM participants WHERE id = ?`).bind(id).first();
+    if (!existing) return badRequest("参加者が見つかりません");
+  }
+  const requestRows = [];
+  for (const req of body.requests || []) {
+    const period = String(req.period || "");
+    const dept = departmentFor(req.department_key);
+    if (!isPeriodKey(period) || !dept || dept.period !== period) return badRequest("部署指定が不正です");
+    requestRows.push({
+      period,
+      departmentKey: dept.key,
+      option1: asText(req.option1, 120),
+      option2: asText(req.option2, 120),
+      note: asText(req.note, 200)
+    });
+  }
 
   const participantId = id || Number((await db.prepare(
     `INSERT INTO participants (denokai_id, name, executive_committee) VALUES (?, ?, ?) RETURNING id`
@@ -52,6 +261,7 @@ async function saveParticipant(db: D1Database, body: Record<string, any>) {
   const entries = body.entries || {};
   for (const period of periods) {
     const e = entries[period.key] || {};
+    const transport = requiredEnum(e.transport, ["none", "driver", "passenger", "shuttle"], "none");
     await db.prepare(`
       INSERT INTO participant_period_entries (
         participant_id, period, participates, previous_lunch, previous_dinner, event_breakfast,
@@ -63,27 +273,27 @@ async function saveParticipant(db: D1Database, body: Record<string, any>) {
       participantId,
       period.key,
       e.participates ? 1 : 0,
-      e.previous_lunch || null,
-      e.previous_dinner || null,
-      e.event_breakfast || null,
-      Math.max(0, Number(e.event_lunch_count || 0)),
-      Math.max(0, Number(e.sendan_tea_count || 0)),
-      String(e.hotel_name || ""),
-      e.transport || "none",
+      optionalEnum(e.previous_lunch, ["need", "none"]),
+      optionalEnum(e.previous_dinner, ["need", "none"]),
+      optionalEnum(e.event_breakfast, ["need", "none"]),
+      asNonNegativeInt(e.event_lunch_count),
+      asNonNegativeInt(e.sendan_tea_count),
+      asText(e.hotel_name, 120),
+      transport,
       e.shuttle_outbound ? 1 : 0,
-      e.shuttle_outbound_station || null,
-      String(e.shuttle_outbound_time_label || ""),
+      optionalEnum(e.shuttle_outbound_station, ["鴻巣", "北本"]),
+      transport === "shuttle" ? asText(e.shuttle_outbound_time_label, 20) : "",
       e.shuttle_return ? 1 : 0,
-      e.shuttle_return_station || null,
-      String(e.shuttle_return_time_label || "")
+      optionalEnum(e.shuttle_return_station, ["鴻巣", "北本"]),
+      transport === "shuttle" ? asText(e.shuttle_return_time_label, 20) : ""
     ).run();
   }
 
-  for (const req of body.requests || []) {
+  for (const req of requestRows) {
     await db.prepare(`
       INSERT INTO department_requests (participant_id, period, department_key, option1, option2, note)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).bind(participantId, req.period, req.department_key, req.option1 || "", req.option2 || "", req.note || "").run();
+    `).bind(participantId, req.period, req.departmentKey, req.option1, req.option2, req.note).run();
   }
 
   return json({ ok: true, id: participantId });
@@ -97,11 +307,11 @@ async function deleteParticipant(db: D1Database, id: number) {
 async function clearUndecided(db: D1Database, body: Record<string, any>) {
   const participantId = Number(body.participant_id || 0);
   const period = String(body.period || "");
-  if (!participantId || !period) return json({ error: "未定を解除できませんでした" }, { status: 400 });
+  if (!participantId || !isPeriodKey(period)) return badRequest("未定を解除できませんでした");
   await db.prepare(`
     DELETE FROM department_requests
     WHERE participant_id = ? AND period = ? AND department_key = ?
-  `).bind(participantId, period, `${period}:未定`).run();
+  `).bind(participantId, period, departmentKeyFor(period, "未定")).run();
   return json({ ok: true });
 }
 
@@ -112,27 +322,35 @@ async function listExternalParticipation(db: D1Database) {
 
 async function saveExternalParticipation(db: D1Database, body: Record<string, any>) {
   const id = Number(body.id || 0);
+  const seiinName = asText(body.seiin_name, 100);
+  const denokaiName = asText(body.denokai_name, 100);
+  const seiin = externalSeiinGroups.find(group => group.name === seiinName);
+  if (!seiinName || !denokaiName) return badRequest("聖院名と伝道会名を入力してください");
+  if (!seiin || !seiin.denokai.includes(denokaiName)) return badRequest("聖院名と伝道会名の組み合わせが不正です");
+  if (id) {
+    const existing = await db.prepare(`SELECT id FROM external_participation WHERE id = ?`).bind(id).first();
+    if (!existing) return badRequest("他聖院の参加入力が見つかりません");
+  }
   const values = [
-    String(body.seiin_name || "").trim(),
-    String(body.denokai_name || "").trim(),
-    Number(body.previous_participants || 0),
+    seiinName,
+    denokaiName,
+    asNonNegativeInt(body.previous_participants),
     0,
-    Number(body.previous_lunch || 0),
-    Number(body.previous_dinner || 0),
-    Number(body.previous_shuttle || 0),
-    String(body.previous_transport || "none"),
-    String(body.previous_outbound_time_label || ""),
-    String(body.previous_return_time_label || ""),
-    Number(body.event_participants || 0),
-    Number(body.event_breakfast || 0),
-    Number(body.event_lunch_count || 0),
-    Number(body.sendan_tea_count || 0),
-    Number(body.event_shuttle || 0),
-    String(body.event_transport || "none"),
-    String(body.event_outbound_time_label || ""),
-    String(body.event_return_time_label || "")
+    asNonNegativeInt(body.previous_lunch),
+    asNonNegativeInt(body.previous_dinner),
+    asNonNegativeInt(body.previous_shuttle),
+    requiredEnum(body.previous_transport, ["none", "shuttle"], "none"),
+    asText(body.previous_outbound_time_label, 20),
+    asText(body.previous_return_time_label, 20),
+    asNonNegativeInt(body.event_participants),
+    asNonNegativeInt(body.event_breakfast),
+    asNonNegativeInt(body.event_lunch_count),
+    asNonNegativeInt(body.sendan_tea_count),
+    asNonNegativeInt(body.event_shuttle),
+    requiredEnum(body.event_transport, ["none", "shuttle"], "none"),
+    asText(body.event_outbound_time_label, 20),
+    asText(body.event_return_time_label, 20)
   ];
-  if (!values[0] || !values[1]) return json({ error: "聖院名と伝道会名を入力してください" }, { status: 400 });
   if (id) {
     await db.prepare(`
       UPDATE external_participation
@@ -171,18 +389,20 @@ async function listExternalCounts(db: D1Database) {
 
 async function saveExternalCounts(db: D1Database, body: Record<string, any>) {
   for (const [key, value] of Object.entries(body.counts || {})) {
+    if (!/^[a-z0-9_]+$/.test(key)) continue;
     await db.prepare(`
       INSERT INTO external_counts (item_key, count, updated_at)
       VALUES (?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(item_key) DO UPDATE SET count = excluded.count, updated_at = CURRENT_TIMESTAMP
-    `).bind(key, Math.max(0, Number(value || 0))).run();
+    `).bind(key, asNonNegativeInt(value)).run();
   }
   for (const [key, value] of Object.entries(body.texts || {})) {
+    if (!/^[a-z0-9_]+$/.test(key)) continue;
     await db.prepare(`
       INSERT INTO external_texts (item_key, value, updated_at)
       VALUES (?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(item_key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-    `).bind(key, String(value || "")).run();
+    `).bind(key, asText(value, 120)).run();
   }
   return json({ ok: true });
 }
@@ -198,34 +418,34 @@ async function listAggregationEntries(db: D1Database) {
 
 async function saveAggregationEntries(db: D1Database, body: Record<string, any>) {
   const entries = Array.isArray(body.entries) ? body.entries : [];
-  const lockedTargetTotals: Record<string, string> = {
-    myouou_fuda_target: "myouou_fuda_total",
-    shouzai_dama_target: "shouzai_dama_total",
-    fuda_target: "fuda_total",
-    water_target: "water_total"
-  };
+  const normalized: { denokaiId: number; itemKey: string; value: number }[] = [];
   for (const entry of entries) {
     const denokaiId = Number(entry.denokai_id || 0);
     const itemKey = String(entry.item_key || "").trim();
-    const value = Math.max(0, Number(entry.value || 0));
-    if (!denokaiId || !itemKey) continue;
-    const totalKey = lockedTargetTotals[itemKey];
+    const value = asNonNegativeInt(entry.value);
+    if (!await denokaiExists(db, denokaiId)) return badRequest("集計対象の伝道会が見つかりません");
+    if (!aggregationItemKeys.has(itemKey)) return badRequest("集計項目が不正です");
+    const current = await db.prepare(`
+      SELECT value FROM aggregation_entries WHERE denokai_id = ? AND item_key = ?
+    `).bind(denokaiId, itemKey).first();
+    if (current && value < Number(current.value || 0)) return badRequest("前回より少ない数は保存できません");
+    const totalKey = lockedAggregationTargetTotals[itemKey];
     if (totalKey) {
       const reported = Number((await db.prepare(`
         SELECT value FROM aggregation_entries WHERE denokai_id = ? AND item_key = ?
       `).bind(denokaiId, totalKey).first())?.value || 0);
-      const current = await db.prepare(`
-        SELECT value FROM aggregation_entries WHERE denokai_id = ? AND item_key = ?
-      `).bind(denokaiId, itemKey).first();
-      if (reported > 0 && current && Number(current.value || 0) !== value) continue;
+      if (reported > 0 && current && Number(current.value || 0) !== value) return badRequest("ロック済みの目標は変更できません");
     }
+    normalized.push({ denokaiId, itemKey, value });
+  }
+  for (const entry of normalized) {
     await db.prepare(`
       INSERT INTO aggregation_entries (denokai_id, item_key, value, updated_at)
       VALUES (?, ?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(denokai_id, item_key) DO UPDATE SET
         value = excluded.value,
         updated_at = CURRENT_TIMESTAMP
-    `).bind(denokaiId, itemKey, value).run();
+    `).bind(entry.denokaiId, entry.itemKey, entry.value).run();
   }
   return json({ ok: true });
 }
@@ -238,8 +458,9 @@ async function listDepartmentLeads(db: D1Database) {
 async function saveDepartmentLead(db: D1Database, body: Record<string, any>) {
   const period = String(body.period || "");
   const departmentKey = String(body.department_key || "");
-  const leaderName = String(body.leader_name || "").trim();
-  if (!period || !departmentKey) return json({ error: "部署が見つかりません" }, { status: 400 });
+  const leaderName = asText(body.leader_name, 120);
+  const dept = departmentFor(departmentKey);
+  if (!isPeriodKey(period) || !dept || dept.period !== period) return badRequest("部署が見つかりません");
   await db.prepare(`
     INSERT INTO department_leads (period, department_key, leader_name, updated_at)
     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -249,40 +470,97 @@ async function saveDepartmentLead(db: D1Database, body: Record<string, any>) {
 }
 
 async function listNariAssignments(db: D1Database) {
-  const rows = await db.prepare(`SELECT period, altar, role, names FROM nari_assignments`).all();
-  return json(rows.results || []);
+  const assignments = await db.prepare(`
+    SELECT period, altar, role, note, names AS legacy_names
+    FROM nari_assignments
+    ORDER BY period, altar, role
+  `).all();
+  const members = await db.prepare(`
+    SELECT period, altar, role, participant_id
+    FROM nari_assignment_members
+    ORDER BY period, altar, role, participant_id
+  `).all();
+  const memberIds = new Map<string, number[]>();
+  for (const member of members.results || []) {
+    const row = member as any;
+    const key = `${row.period}:${row.altar}:${row.role}`;
+    memberIds.set(key, [...(memberIds.get(key) || []), Number(row.participant_id)]);
+  }
+  return json((assignments.results || []).map((assignment: any) => ({
+    ...assignment,
+    participant_ids: memberIds.get(`${assignment.period}:${assignment.altar}:${assignment.role}`) || []
+  })));
 }
 
 async function saveNariAssignment(db: D1Database, body: Record<string, any>) {
   const period = String(body.period || "");
   const altar = String(body.altar || "");
   const role = String(body.role || "");
-  const names = String(body.names || "").trim();
-  if (!period || !altar || !role) return json({ error: "鳴り護摩の欄が見つかりません" }, { status: 400 });
+  const note = asText(body.note, 500);
+  const participantIds = Array.from(new Set(
+    (Array.isArray(body.participant_ids) ? body.participant_ids : [])
+      .map(value => Number(value))
+      .filter(value => Number.isInteger(value) && value > 0)
+  ));
+  if (!["previous_day", "event_day"].includes(period) || !["木", "火", "土", "金", "水"].includes(altar) || !["斎主", "補佐", "霊査"].includes(role)) return badRequest("鳴り護摩の欄が見つかりません");
+  for (const participantId of participantIds) {
+    const participant = await db.prepare(`SELECT id FROM participants WHERE id = ?`).bind(participantId).first();
+    if (!participant) return badRequest("参加者が見つかりません");
+    const anotherAltar = await db.prepare(`
+      SELECT altar FROM nari_assignment_members
+      WHERE period = ? AND participant_id = ? AND altar != ?
+      LIMIT 1
+    `).bind(period, participantId, altar).first();
+    if (anotherAltar) return badRequest("同じ期間に別の壇へ割り当て済みの参加者がいます");
+  }
   await db.prepare(`
-    INSERT INTO nari_assignments (period, altar, role, names, updated_at)
-    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(period, altar, role) DO UPDATE SET names = excluded.names, updated_at = CURRENT_TIMESTAMP
-  `).bind(period, altar, role, names).run();
+    INSERT INTO nari_assignments (period, altar, role, names, note, updated_at)
+    VALUES (?, ?, ?, '', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(period, altar, role) DO UPDATE SET note = excluded.note, updated_at = CURRENT_TIMESTAMP
+  `).bind(period, altar, role, note).run();
+  await db.prepare(`
+    DELETE FROM nari_assignment_members
+    WHERE period = ? AND altar = ? AND role = ?
+  `).bind(period, altar, role).run();
+  if (participantIds.length) {
+    await db.batch(participantIds.map(participantId => db.prepare(`
+      INSERT INTO nari_assignment_members (period, altar, role, participant_id)
+      VALUES (?, ?, ?, ?)
+    `).bind(period, altar, role, participantId)));
+  }
   await syncNariAssignmentsToRequests(db, period);
   return json({ ok: true });
 }
 
 async function listStaffAssignments(db: D1Database) {
-  const rows = await db.prepare(`SELECT period, department_key, names FROM staff_assignments`).all();
-  return json(rows.results || []);
+  const rows = await db.prepare(`SELECT period, department_key, note, names AS legacy_names FROM staff_assignments`).all();
+  const members = await db.prepare(`SELECT period, department_key, participant_id FROM staff_assignment_members`).all();
+  const memberIds = new Map<string, number[]>();
+  for (const member of members.results || []) {
+    const row = member as any;
+    const key = `${row.period}:${row.department_key}`;
+    memberIds.set(key, [...(memberIds.get(key) || []), Number(row.participant_id)]);
+  }
+  return json((rows.results || []).map((row: any) => ({ ...row, participant_ids: memberIds.get(`${row.period}:${row.department_key}`) || [] })));
 }
 
 async function saveStaffAssignment(db: D1Database, body: Record<string, any>) {
   const period = String(body.period || "");
   const departmentKey = String(body.department_key || "");
-  const names = String(body.names || "").trim();
-  if (!period || !departmentKey) return json({ error: "部署が見つかりません" }, { status: 400 });
+  const note = asText(body.note, 500);
+  const participantIds = Array.from(new Set((Array.isArray(body.participant_ids) ? body.participant_ids : []).map(Number).filter(id => Number.isInteger(id) && id > 0)));
+  const dept = departmentFor(departmentKey);
+  if (!isPeriodKey(period) || !dept || dept.period !== period) return badRequest("部署が見つかりません");
+  for (const participantId of participantIds) {
+    if (!await db.prepare(`SELECT id FROM participants WHERE id = ?`).bind(participantId).first()) return badRequest("参加者が見つかりません");
+  }
   await db.prepare(`
-    INSERT INTO staff_assignments (period, department_key, names, updated_at)
-    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(period, department_key) DO UPDATE SET names = excluded.names, updated_at = CURRENT_TIMESTAMP
-  `).bind(period, departmentKey, names).run();
+    INSERT INTO staff_assignments (period, department_key, names, note, updated_at)
+    VALUES (?, ?, '', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(period, department_key) DO UPDATE SET note = excluded.note, updated_at = CURRENT_TIMESTAMP
+  `).bind(period, departmentKey, note).run();
+  await db.prepare(`DELETE FROM staff_assignment_members WHERE period = ? AND department_key = ?`).bind(period, departmentKey).run();
+  if (participantIds.length) await db.batch(participantIds.map(id => db.prepare(`INSERT INTO staff_assignment_members (period, department_key, participant_id) VALUES (?, ?, ?)`).bind(period, departmentKey, id)));
   return json({ ok: true });
 }
 
@@ -308,25 +586,26 @@ async function saveArrangement(db: D1Database, body: Record<string, any>) {
     const saved = await db.prepare(`
       INSERT INTO arrangements (category, kind, destination, handler, arranged_on, due_on, received_on, status, memo, sort_order, updated_at)
       VALUES (?, '注文', '', '', '', '', '', '未手配', '', ?, CURRENT_TIMESTAMP) RETURNING id
-    `).bind(String(body.category || ""), maxOrder + 1).first();
+    `).bind(asText(body.category, 60), maxOrder + 1).first();
     return json({ ok: true, id: saved?.id });
   }
   const current = await db.prepare(`SELECT category, kind, status, memo FROM arrangements WHERE id = ?`).bind(id).first() as any;
+  if (!current) return badRequest("手配項目が見つかりません");
   await db.prepare(`
     UPDATE arrangements
     SET category = ?, kind = ?, destination = ?, handler = ?, arranged_on = ?, due_on = ?, received_on = ?,
         status = ?, memo = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).bind(
-    String(body.category ?? current?.category ?? ""),
-    String(body.kind ?? current?.kind ?? "注文"),
-    String(body.destination || ""),
-    String(body.handler || ""),
-    String(body.arranged_on || ""),
-    String(body.due_on || ""),
-    String(body.received_on || ""),
-    String(body.status ?? current?.status ?? "未手配"),
-    String(body.memo ?? current?.memo ?? ""),
+    asText(body.category ?? current?.category ?? "", 60),
+    requiredEnum(body.kind ?? current?.kind, ["注文", "届け出"], "注文"),
+    asText(body.destination, 120),
+    asText(body.handler, 120),
+    asText(body.arranged_on, 20),
+    asText(body.due_on, 20),
+    asText(body.received_on, 20),
+    asText(body.status ?? current?.status ?? "未手配", 40),
+    asText(body.memo ?? current?.memo ?? "", 1000),
     id
   ).run();
   return json({ ok: true, id });
@@ -335,27 +614,29 @@ async function saveArrangement(db: D1Database, body: Record<string, any>) {
 async function saveArrangementDetail(db: D1Database, body: Record<string, any>) {
   const id = Number(body.id || 0);
   const arrangementId = Number(body.arrangement_id || 0);
-  const name = String(body.name || "").trim();
+  const name = asText(body.name, 120);
   if (id) {
     const current = await db.prepare(`SELECT unit, memo FROM arrangement_details WHERE id = ?`).bind(id).first() as any;
+    if (!current) return badRequest("手配明細が見つかりません");
     await db.prepare(`
       UPDATE arrangement_details
       SET name = ?, quantity = ?, quantity_500ml = ?, quantity_izumi = ?, unit = ?, handler = ?, memo = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).bind(
       name,
-      Math.max(0, Number(body.quantity || 0)),
-      Math.max(0, Number(body.quantity_500ml || 0)),
-      Math.max(0, Number(body.quantity_izumi || 0)),
-      String(body.unit ?? current?.unit ?? ""),
-      String(body.handler || ""),
-      String(body.memo ?? current?.memo ?? ""),
+      asNonNegativeInt(body.quantity),
+      asNonNegativeInt(body.quantity_500ml),
+      asNonNegativeInt(body.quantity_izumi),
+      asText(body.unit ?? current?.unit ?? "", 20),
+      asText(body.handler, 120),
+      asText(body.memo ?? current?.memo ?? "", 1000),
       id
     ).run();
     return json({ ok: true, id });
   }
-  if (!arrangementId) return json({ error: "明細の追加先が見つかりません" }, { status: 400 });
+  if (!arrangementId) return badRequest("明細の追加先が見つかりません");
   const arrangement = await db.prepare(`SELECT category FROM arrangements WHERE id = ?`).bind(arrangementId).first() as any;
+  if (!arrangement) return badRequest("明細の追加先が見つかりません");
   let nextOrder = Number((await db.prepare(`
     SELECT COALESCE(MAX(sort_order), 0) AS sort_order FROM arrangement_details WHERE arrangement_id = ?
   `).bind(arrangementId).first())?.sort_order || 0) + 1;
@@ -376,25 +657,24 @@ async function saveArrangementDetail(db: D1Database, body: Record<string, any>) 
   `).bind(
     arrangementId,
     name || (arrangement?.category === "御神水" ? "" : "追加明細"),
-    Math.max(0, Number(body.quantity || 0)),
-    Math.max(0, Number(body.quantity_500ml || 0)),
-    Math.max(0, Number(body.quantity_izumi || 0)),
-    String(body.unit || ""),
-    String(body.handler || ""),
-    String(body.memo || ""),
+    asNonNegativeInt(body.quantity),
+    asNonNegativeInt(body.quantity_500ml),
+    asNonNegativeInt(body.quantity_izumi),
+    asText(body.unit, 20),
+    asText(body.handler, 120),
+    asText(body.memo, 1000),
     nextOrder
   ).first();
   return json({ ok: true, id: saved?.id });
 }
 
 async function syncNariAssignmentsToRequests(db: D1Database, period: string) {
-  const assignments = await db.prepare(`SELECT altar, role, names FROM nari_assignments WHERE period = ?`)
-    .bind(period).all();
-  const people = await db.prepare(`
-    SELECT p.id, p.name, d.name AS denokai_name
-    FROM participants p
-    JOIN denokai d ON d.id = p.denokai_id
-  `).all();
+  const assignments = await db.prepare(`
+    SELECT m.participant_id, m.altar, m.role
+    FROM nari_assignment_members m
+    WHERE m.period = ?
+    ORDER BY m.participant_id, m.altar, m.role
+  `).bind(period).all();
   const requests = await db.prepare(`
     SELECT id, participant_id
     FROM department_requests
@@ -402,17 +682,13 @@ async function syncNariAssignmentsToRequests(db: D1Database, period: string) {
   `).bind(period, `${period}:鳴り護摩`).all();
 
   const assigned = new Map<number, { altar: string; roles: Set<string> }>();
-  const peopleRows = (people.results || []) as any[];
   const assignmentRows = (assignments.results || []) as any[];
   const requestRows = (requests.results || []) as any[];
-  for (const person of peopleRows) {
-    const displayName = `${person.name}（${person.denokai_name}）`;
-    for (const row of assignmentRows) {
-      if (!String(row.names || "").includes(displayName)) continue;
-      const current = assigned.get(person.id) || { altar: row.altar, roles: new Set<string>() };
-      if (current.altar === row.altar) current.roles.add(row.role);
-      assigned.set(person.id, current);
-    }
+  for (const row of assignmentRows) {
+    const participantId = Number(row.participant_id);
+    const current = assigned.get(participantId) || { altar: String(row.altar), roles: new Set<string>() };
+    if (current.altar === row.altar) current.roles.add(String(row.role));
+    assigned.set(participantId, current);
   }
 
   const roleOrder = ["斎主", "補佐", "霊査"];
@@ -456,7 +732,9 @@ function appHtml() {
     header { position:sticky; top:0; z-index:2; padding:14px 18px; background:#f1e2f7; border-bottom:1px solid var(--line); }
     h1 { margin:0; font-size:20px; }
     main { max-width:1180px; margin:0 auto; padding:14px; display:grid; gap:12px; }
+    body.full-width main { max-width:none; width:100%; padding:14px 18px; }
     body.arrangement-wide main { max-width:none; width:100%; padding:14px 0; }
+    body.full-width section.wide { border-left:0; border-right:0; border-radius:0; }
     body.arrangement-wide #arrangementPage { border-left:0; border-right:0; border-radius:0; }
     section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
     h2 { margin:0 0 10px; font-size:17px; }
@@ -662,12 +940,18 @@ function appHtml() {
     .staff-name { display:inline; white-space:nowrap; }
     .staff-sep { display:inline; }
     .copy-name { cursor:pointer; text-decoration:underline; text-decoration-color:#d6bce5; text-underline-offset:2px; }
-    .nari-cell-input { width:100%; min-height:42px; border:0; border-radius:0; padding:2px; resize:vertical; font:inherit; background:transparent; }
-    .nari-table { border-collapse:separate !important; border-spacing:0; }
+    .nari-cell { display:grid; gap:4px; min-width:170px; }
+    .nari-members { display:flex; flex-wrap:wrap; gap:3px; }
+    .nari-member { display:inline-flex; align-items:center; gap:3px; padding:2px 4px 2px 6px; border:1px solid #cdb8da; border-radius:4px; background:#f8f2fb; font-size:12px; line-height:1.25; }
+    .nari-member-remove { min-width:18px; min-height:18px; padding:0; border:0; border-radius:3px; background:transparent; color:#713d54; font-size:15px; line-height:1; }
+    .nari-member-add { min-height:28px; padding:3px 5px; font-size:12px; }
+    .nari-note { width:100%; min-height:30px; border:0; border-top:1px solid #ded0e4; border-radius:0; padding:3px 0 0; resize:vertical; font:inherit; font-size:12px; background:transparent; }
+    .nari-table { min-width:760px !important; table-layout:fixed; border-collapse:separate !important; border-spacing:0; }
     .nari-table th, .nari-table td { border:0 !important; border-right:1px solid #9b9b9b !important; border-bottom:1px solid #9b9b9b !important; }
     .nari-table th:first-child, .nari-table td:first-child { border-left:1px solid #9b9b9b !important; }
     .nari-table thead th { border-top:1px solid #9b9b9b !important; }
     .staff-cell-input { width:100%; min-height:34px; border:0; border-radius:0; padding:2px; resize:vertical; font:inherit; background:transparent; }
+    .staff-members-input { width:100%; min-height:46px; max-height:46px; padding:2px; font:inherit; }
     .page-break-before { break-before:page; page-break-before:always; }
     .shuttle-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px 14px; }
     .reception-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
@@ -681,7 +965,7 @@ function appHtml() {
     .denokai-section + .denokai-section { margin-top:18px; }
     @media print {
       @page { size:A4 portrait; margin:7mm; }
-      header, .top-tabs, .tabs, button, .pdf-button { display:none !important; }
+      header, .top-tabs, .tabs, button, .pdf-button, .nari-member-add, .nari-note { display:none !important; }
       main { display:block; padding:0; max-width:none; }
       section.page { display:none !important; border:0; padding:0; }
       section.page.active { display:block !important; }
@@ -761,6 +1045,7 @@ function appHtml() {
     }
     @media (max-width: 700px) {
       main { padding:8px; }
+      body.full-width main { padding:8px; }
       body.arrangement-wide main { padding:8px 0; }
       body.arrangement-wide #arrangementPage { padding:8px 0; }
       body.arrangement-wide #arrangementPage h2,
@@ -896,18 +1181,18 @@ function appHtml() {
     </section>
     <section id="denokaiPage" class="page wide">
       <h2>伝道会別一覧</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="denokaiList" class="cards"></div>
     </section>
     <section id="allPage" class="page wide">
       <h2>全体一覧</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="allList" class="cards"></div>
     </section>
     <section id="staffPage" class="page wide">
       <h2>スタッフ表</h2>
       <div class="staff-header-row">
-        <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+        <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
         <div id="eventRolesHeader" class="event-roles"></div>
       </div>
       <div class="tabs" id="previewTabs"></div>
@@ -915,33 +1200,33 @@ function appHtml() {
     </section>
     <section id="nariStaffPage" class="page wide">
       <h2>鳴り護摩スタッフ表</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="nariStaffStandalone"></div>
     </section>
     <section id="receptionPage" class="page wide">
       <h2>受付名簿</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="receptionList"></div>
     </section>
     <section id="mealPage" class="page wide">
       <h2>食事一覧</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="mealList"></div>
     </section>
     <section id="teaPage" class="page wide">
       <h2>仙丹茶一覧</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="teaList"></div>
     </section>
     <section id="shuttlePage" class="page wide">
       <h2>送迎一覧</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="shuttleList"></div>
     </section>
     <section id="aggregationPage" class="page wide">
       <h2>集計</h2>
       <div class="aggregation-toolbar">
-        <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+        <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
         <label>入力する伝道会<select id="aggregationDenokai"></select></label>
         <button class="secondary" id="saveAggregation">集計を保存</button>
         <span class="muted" id="aggregationMode"></span>
@@ -950,13 +1235,13 @@ function appHtml() {
     </section>
     <section id="arrangementPage" class="page wide">
       <h2>手配・届け出</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div class="muted">注文、受取・引取、警察・消防への届け出を記録します。</div>
       <div id="arrangementList"></div>
     </section>
     <section id="reportPage" class="page wide">
       <h2>報告書用</h2>
-      <button class="secondary pdf-button" onclick="window.print()">PDF出力</button>
+      <button class="secondary pdf-button" onclick="pdfExport()">PDF出力</button>
       <div id="reportList"></div>
     </section>
   </main>
@@ -998,6 +1283,19 @@ function appHtml() {
     };
     const pathPages = Object.fromEntries(Object.entries(pagePaths).map(([page, path]) => [path, page]));
     pathPages["/sendan-tea-list"] = "teaPage";
+    const fullWidthPages = new Set([
+      "denokaiPage",
+      "allPage",
+      "staffPage",
+      "nariStaffPage",
+      "receptionPage",
+      "mealPage",
+      "teaPage",
+      "shuttlePage",
+      "aggregationPage",
+      "arrangementPage",
+      "reportPage"
+    ]);
     const jp = { preparation:"事前", previous_day:"前日", event_day:"当日", after:"事後", none:"申告なし", driver:"ドライバー", passenger:"同乗", shuttle:"送迎希望", need:"要" };
 
     async function init() {
@@ -1031,6 +1329,35 @@ function appHtml() {
       showPage(pageFromPath || localStorage.getItem("goma.activePage") || "inputPage", false);
     }
 
+    async function pdfExport() {
+      const button = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+      if (button) {
+        button.disabled = true;
+        button.textContent = "PDF作成中...";
+      }
+      try {
+        const response = await fetch("/api/pdf", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ path: window.location.pathname })
+        });
+        if (!response.ok) throw new Error("PDFの作成に失敗しました");
+        const blob = await response.blob();
+        const download = document.createElement("a");
+        download.href = URL.createObjectURL(blob);
+        download.download = "hachidai-myouou-gomaku.pdf";
+        download.click();
+        URL.revokeObjectURL(download.href);
+      } catch {
+        window.print();
+      } finally {
+        if (button) {
+          button.disabled = false;
+          button.textContent = "PDF出力";
+        }
+      }
+    }
+
     async function loadExternalCounts() {
       const rows = await fetch("/api/external-counts").then(r => r.json());
       externalCounts = Object.fromEntries(rows.map(r => [r.item_key, r.count]));
@@ -1058,12 +1385,15 @@ function appHtml() {
 
     async function loadNariAssignments() {
       const rows = await fetch("/api/nari-assignments").then(r => r.json());
-      nariAssignments = Object.fromEntries(rows.map(r => [r.period + ":" + r.altar + ":" + r.role, r.names || ""]));
+      nariAssignments = Object.fromEntries(rows.map(r => [r.period + ":" + r.altar + ":" + r.role, {
+        participant_ids: Array.isArray(r.participant_ids) ? r.participant_ids.map(Number) : [],
+        note: r.note || r.legacy_names || ""
+      }]));
     }
 
     async function loadStaffAssignments() {
       const rows = await fetch("/api/staff-assignments").then(r => r.json());
-      staffAssignments = Object.fromEntries(rows.map(r => [r.period + ":" + r.department_key, r.names || ""]));
+      staffAssignments = Object.fromEntries(rows.map(r => [r.period + ":" + r.department_key, { participant_ids: r.participant_ids || [], note: r.note || r.legacy_names || "" }]));
     }
 
     function bindMainTabs() {
@@ -1078,6 +1408,7 @@ function appHtml() {
     function showPage(pageId, updateUrl = true) {
       if (!$(pageId)) pageId = "inputPage";
       localStorage.setItem("goma.activePage", pageId);
+      document.body.classList.toggle("full-width", fullWidthPages.has(pageId));
       document.body.classList.toggle("arrangement-wide", pageId === "arrangementPage");
       document.querySelectorAll("#mainTabs .tab").forEach(t => t.classList.toggle("active", t.dataset.page === pageId));
       document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === pageId));
@@ -1163,6 +1494,31 @@ function appHtml() {
     function groupOrder(group) {
       const index = master.groups.findIndex(g => g.key === group);
       return index < 0 ? 99 : index;
+    }
+
+    function departmentLabelForKey(key) {
+      const text = String(key || "");
+      return master.departments.find(d => d.key === text)?.label || text.split(":").pop() || text;
+    }
+
+    function departmentKeyFor(period, label) {
+      return period + ":" + label;
+    }
+
+    function isDepartmentKeyForLabel(key, label) {
+      return String(key || "").endsWith(":" + label);
+    }
+
+    function isParticipationOnlyRequest(request) {
+      return isDepartmentKeyForLabel(request.department_key, "参加のみ");
+    }
+
+    function isNariRequest(request) {
+      return isDepartmentKeyForLabel(request.department_key, "鳴り護摩");
+    }
+
+    function isUndecidedRequest(request) {
+      return isDepartmentKeyForLabel(request.department_key, "未定");
     }
 
     function deptControl(d) {
@@ -1274,7 +1630,7 @@ function appHtml() {
         return { period, department_key:key, option1, option2, note };
       });
       ["previous_day", "event_day"].forEach(period => {
-        if (dayModes[period] === "general") selected.push({ period, department_key: period + ":参加のみ", option1: "", option2: "" });
+        if (dayModes[period] === "general") selected.push({ period, department_key: departmentKeyFor(period, "参加のみ"), option1: "", option2: "" });
       });
       return selected;
     }
@@ -1287,11 +1643,11 @@ function appHtml() {
       if (entries.previous_day.participates) {
         if (!entries.previous_day.previous_lunch) return "前日昼食を選択してください";
         if (!entries.previous_day.previous_dinner) return "前日夕食を選択してください";
-        if (dayModes.previous_day === "staff" && !reqs.some(r => r.period === "previous_day" && !r.department_key.endsWith(":参加のみ"))) return "前日部署を選択してください";
+        if (dayModes.previous_day === "staff" && !reqs.some(r => r.period === "previous_day" && !isParticipationOnlyRequest(r))) return "前日部署を選択してください";
       }
       if (entries.event_day.participates) {
         if (dayModes.event_day === "staff" && !entries.event_day.event_breakfast) return "当日朝食を選択してください";
-        if (dayModes.event_day === "staff" && !reqs.some(r => r.period === "event_day" && !r.department_key.endsWith(":参加のみ"))) return "当日部署を選択してください";
+        if (dayModes.event_day === "staff" && !reqs.some(r => r.period === "event_day" && !isParticipationOnlyRequest(r))) return "当日部署を選択してください";
       }
       return "";
     }
@@ -1349,7 +1705,7 @@ function appHtml() {
     function populateExternalDenokai(selected = "") {
       const group = master.externalSeiinGroups.find(g => g.name === $("externalSeiin").value);
       const values = group?.denokai || [];
-      $("externalDenokai").innerHTML = '<option value="">選択</option>'+values.map(name => '<option value="'+escapeText(name)+'">'+escapeText(compactExternalDenokaiName(name))+'</option>').join("");
+      $("externalDenokai").innerHTML = '<option value="">選択</option>'+values.map(name => '<option value="'+escapeAttr(name)+'">'+escapeText(compactExternalDenokaiName(name))+'</option>').join("");
       if (selected && values.includes(selected)) $("externalDenokai").value = selected;
     }
 
@@ -1431,7 +1787,7 @@ function appHtml() {
     }
 
     function participantCard(p) {
-      return '<div class="card"><b>'+p.name+'</b> <span class="muted">'+denokaiLabel(p.denokai_name)+'</span><div class="muted">'+summary(p)+'</div><div class="row"><button class="secondary" onclick="editParticipant('+p.id+')">編集</button><button class="danger" onclick="deleteParticipant('+p.id+')">削除</button></div></div>';
+      return '<div class="card"><b>'+escapeText(p.name)+'</b> <span class="muted">'+denokaiLabel(p.denokai_name)+'</span><div class="muted">'+summary(p)+'</div><div class="row"><button class="secondary" onclick="editParticipant('+p.id+')">編集</button><button class="danger" onclick="deleteParticipant('+p.id+')">削除</button></div></div>';
     }
 
     function renderParticipantLists() {
@@ -1508,12 +1864,12 @@ function appHtml() {
       if (!rows.length) return '<div class="muted">まだ登録がありません。</div>';
       if (compact) {
         return '<div class="table-wrap side-table"><table><thead><tr><th>氏名</th><th>前日</th><th>当日</th><th class="actions">操作</th></tr></thead><tbody>'+rows.map(p => {
-      const nameCell = '<b>'+p.name+'</b>'+(showDenokai ? '<div class="muted">'+denokaiLabel(p.denokai_name)+'</div>' : '');
+      const nameCell = '<b>'+escapeText(p.name)+'</b>'+(showDenokai ? '<div class="muted">'+denokaiLabel(p.denokai_name)+'</div>' : '');
           return '<tr><td>'+nameCell+(p.executive_committee ? '<div class="muted">実行委員</div>' : '')+'</td><td>'+deptSummary(p, "previous_day")+'</td><td>'+deptSummary(p, "event_day")+'</td><td class="actions"><button class="secondary" onclick="editParticipant('+p.id+')">編集</button> <button class="danger" onclick="deleteParticipant('+p.id+')">削除</button></td></tr>';
         }).join("")+'</tbody></table></div>';
       }
       return '<div class="table-wrap"><table><thead><tr><th class="medium">氏名</th><th class="medium">事前</th><th class="widecol">前日</th><th class="widecol">当日</th><th class="medium">事後</th><th class="widecol">食事・数量</th><th class="medium">移動</th>'+(actions ? '<th class="medium">操作</th>' : '')+'</tr></thead><tbody>'+rows.map(p => {
-        const nameCell = '<b>'+p.name+'</b>'+(showDenokai ? '<div class="muted">'+denokaiLabel(p.denokai_name)+'</div>' : '');
+        const nameCell = '<b>'+escapeText(p.name)+'</b>'+(showDenokai ? '<div class="muted">'+denokaiLabel(p.denokai_name)+'</div>' : '');
         return '<tr><td>'+nameCell+(p.executive_committee ? '<div class="muted">実行委員</div>' : '')+'</td><td>'+deptSummary(p, "preparation")+'</td><td>'+deptSummary(p, "previous_day")+'</td><td>'+deptSummary(p, "event_day")+'</td><td>'+deptSummary(p, "after")+'</td><td>'+mealSummary(p)+'</td><td>'+transportSummary(p)+'</td>'+(actions ? '<td class="actions"><button class="secondary" onclick="editParticipant('+p.id+')">編集</button> <button class="danger" onclick="deleteParticipant('+p.id+')">削除</button></td>' : '')+'</tr>';
       }).join("")+'</tbody></table></div>';
     }
@@ -1523,7 +1879,7 @@ function appHtml() {
       const previousRows = master.denokai.map(d => {
         const people = participants.filter(p => p.denokai_name === d.name);
         const previousPeople = people.filter(p => entryOf(p, "previous_day").participates);
-        const previousStaff = previousPeople.filter(p => !p.requests.some(r => r.period === "previous_day" && r.department_key.endsWith(":参加のみ"))).length;
+        const previousStaff = previousPeople.filter(p => !p.requests.some(r => r.period === "previous_day" && isParticipationOnlyRequest(r))).length;
         const previousGeneral = previousPeople.length - previousStaff;
         const prevLunch = people.filter(p => entryOf(p, "previous_day").participates && entryOf(p, "previous_day").previous_lunch === "need").length;
         const prevDinner = people.filter(p => entryOf(p, "previous_day").participates && entryOf(p, "previous_day").previous_dinner === "need").length;
@@ -1557,7 +1913,7 @@ function appHtml() {
       const eventRows = master.denokai.map(d => {
         const people = participants.filter(p => p.denokai_name === d.name);
         const eventPeople = people.filter(p => entryOf(p, "event_day").participates);
-        const eventStaff = eventPeople.filter(p => !p.requests.some(r => r.period === "event_day" && r.department_key.endsWith(":参加のみ"))).length;
+        const eventStaff = eventPeople.filter(p => !p.requests.some(r => r.period === "event_day" && isParticipationOnlyRequest(r))).length;
         const eventGeneral = eventPeople.length - eventStaff;
         const breakfast = people.filter(p => entryOf(p, "event_day").participates && entryOf(p, "event_day").event_breakfast === "need").length;
         const lunch = people.reduce((sum, p) => sum + Number(entryOf(p, "event_day").event_lunch_count || 0), 0);
@@ -1604,9 +1960,8 @@ function appHtml() {
       const reqs = p.requests.filter(r => r.period === period);
       if (!reqs.length) return "";
       return reqs.map(r => {
-        const d = master.departments.find(x => x.key === r.department_key);
-        const label = d?.label || r.department_key.split(":").pop();
-        return label + (r.option1 ? '：'+r.option1 : '') + (r.option2 ? ' / '+r.option2 : '') + (r.note ? '：'+r.note : '');
+        const label = departmentLabelForKey(r.department_key);
+        return escapeText(label) + (r.option1 ? '：'+escapeText(r.option1) : '') + (r.option2 ? ' / '+escapeText(r.option2) : '') + (r.note ? '：'+escapeText(r.note) : '');
       }).join("<br>");
     }
 
@@ -1665,6 +2020,14 @@ function appHtml() {
 
     function externalDenokaiShortLabel(name) {
       return escapeText(compactExternalDenokaiName(name));
+    }
+
+    function participantDisplayNameHtml(p) {
+      return escapeText(p.name) + denokaiLabel(p.denokai_name);
+    }
+
+    function participantDisplayNameText(p) {
+      return String(p.name || "") + "【" + String(p.denokai_name || "") + "】";
     }
 
     function externalParticipationRows(field, unit = "名") {
@@ -1736,7 +2099,7 @@ function appHtml() {
       const rows = master.denokai.map(d => {
         const rows = people.filter(p => p.denokai_name === d.name);
         if (!rows.length) return "";
-        return rows.map((p, i) => '<tr>'+(i === 0 ? '<td rowspan="'+rows.length+'">'+denokaiLabel(d.name)+'</td>' : '')+'<td>'+p.name+'</td><td class="checkcol">'+suffix(p)+'</td></tr>').join("");
+        return rows.map((p, i) => '<tr>'+(i === 0 ? '<td rowspan="'+rows.length+'">'+denokaiLabel(d.name)+'</td>' : '')+'<td>'+escapeText(p.name)+'</td><td class="checkcol">'+suffix(p)+'</td></tr>').join("");
       }).join("");
       return rows || extraRows ? '<div class="table-wrap compact-table"><table><thead><tr><th class="medium">伝道会名</th><th>氏名</th><th class="checkcol">'+suffixHeader+'</th></tr></thead><tbody>'+rows+extraRows+'</tbody></table></div>' : '<div class="muted">該当なし</div>';
     }
@@ -1930,16 +2293,16 @@ function appHtml() {
           ? arrangementDetailBlock(row, details)
           : arrangementNoteInput(row);
         const categoryCell = Number(row.id) > 9
-          ? '<input class="arrangement-category-input" data-arrangement-field="category" data-arrangement-id="'+row.id+'" value="'+escapeText(row.category || '')+'" placeholder="分類名を入力">'
+          ? '<input class="arrangement-category-input" data-arrangement-field="category" data-arrangement-id="'+row.id+'" value="'+escapeAttr(row.category || '')+'" placeholder="分類名を入力">'
           : escapeText(row.category);
         const bandClass = index % 2 === 0 ? "arrangement-row-blue" : "arrangement-row-purple";
         const detailClass = detailEnabled(row.category) ? " arrangement-has-details" : "";
         return '<tr class="'+bandClass+detailClass+'" data-arrangement-row="'+row.id+'">'
           +'<th class="arrangement-category">'+categoryCell+'</th>'
-          +'<td><input data-arrangement-field="destination" data-arrangement-id="'+row.id+'" value="'+escapeText(row.destination || '')+'" placeholder="'+(row.kind === '届け出' ? '届け出先' : '手配先')+'"></td>'
-          +'<td><input data-arrangement-field="handler" data-arrangement-id="'+row.id+'" value="'+escapeText(row.handler || '')+'" placeholder="担当者"></td>'
-          +'<td class="arrangement-date"><input type="date" data-arrangement-field="arranged_on" data-arrangement-id="'+row.id+'" value="'+escapeText(row.arranged_on || '')+'"></td>'
-          +'<td class="arrangement-date"><input type="date" data-arrangement-field="received_on" data-arrangement-id="'+row.id+'" value="'+escapeText(row.received_on || '')+'"></td>'
+          +'<td><input data-arrangement-field="destination" data-arrangement-id="'+row.id+'" value="'+escapeAttr(row.destination || '')+'" placeholder="'+(row.kind === '届け出' ? '届け出先' : '手配先')+'"></td>'
+          +'<td><input data-arrangement-field="handler" data-arrangement-id="'+row.id+'" value="'+escapeAttr(row.handler || '')+'" placeholder="担当者"></td>'
+          +'<td class="arrangement-date"><input type="date" data-arrangement-field="arranged_on" data-arrangement-id="'+row.id+'" value="'+escapeAttr(row.arranged_on || '')+'"></td>'
+          +'<td class="arrangement-date"><input type="date" data-arrangement-field="received_on" data-arrangement-id="'+row.id+'" value="'+escapeAttr(row.received_on || '')+'"></td>'
           +'<td class="arrangement-detail-cell">'+detailBlock+'</td>'
           +'</tr>';
       }).join("");
@@ -1968,20 +2331,20 @@ function appHtml() {
 
     function arrangementDetailRow(detail) {
       return '<div class="arrangement-detail-row" data-arrangement-detail-row="'+detail.id+'">'
-        +'<input data-arrangement-detail-field="name" data-arrangement-detail-id="'+detail.id+'" value="'+escapeText(detail.name || '')+'" placeholder="明細名">'
+        +'<input data-arrangement-detail-field="name" data-arrangement-detail-id="'+detail.id+'" value="'+escapeAttr(detail.name || '')+'" placeholder="明細名">'
         +'<span class="arrangement-quantity-wrap"><input type="text" inputmode="numeric" pattern="[0-9]*" data-arrangement-detail-field="quantity" data-arrangement-detail-id="'+detail.id+'" value="'+(Number(detail.quantity || 0) || '')+'"><span class="arrangement-detail-unit">'+escapeText(detail.unit || '')+'</span></span>'
-        +'<input data-arrangement-detail-field="handler" data-arrangement-detail-id="'+detail.id+'" value="'+escapeText(detail.handler || '')+'" placeholder="氏名">'
+        +'<input data-arrangement-detail-field="handler" data-arrangement-detail-id="'+detail.id+'" value="'+escapeAttr(detail.handler || '')+'" placeholder="氏名">'
         +'<textarea data-arrangement-detail-field="memo" data-arrangement-detail-id="'+detail.id+'" rows="1" placeholder="備考欄">'+escapeText(detail.memo || '')+'</textarea>'
         +'</div>';
     }
 
     function waterDetailRow(detail) {
       return '<div class="water-detail-row" data-arrangement-detail-row="'+detail.id+'">'
-        +'<input data-arrangement-detail-field="name" data-arrangement-detail-id="'+detail.id+'" value="'+escapeText(detail.name || '')+'" placeholder="部署名を入力">'
+        +'<input data-arrangement-detail-field="name" data-arrangement-detail-id="'+detail.id+'" value="'+escapeAttr(detail.name || '')+'" placeholder="部署名を入力">'
         +waterQuantityInput(detail, "quantity")
         +waterQuantityInput(detail, "quantity_500ml")
         +waterQuantityInput(detail, "quantity_izumi")
-        +'<input data-arrangement-detail-field="handler" data-arrangement-detail-id="'+detail.id+'" value="'+escapeText(detail.handler || '')+'" placeholder="氏名">'
+        +'<input data-arrangement-detail-field="handler" data-arrangement-detail-id="'+detail.id+'" value="'+escapeAttr(detail.handler || '')+'" placeholder="氏名">'
         +'<textarea data-arrangement-detail-field="memo" data-arrangement-detail-id="'+detail.id+'" rows="1" placeholder="備考欄">'+escapeText(detail.memo || '')+'</textarea>'
         +'</div>';
     }
@@ -2172,8 +2535,8 @@ function appHtml() {
         return e.participates && e.transport === "shuttle" && e[field] !== "不要";
       });
       const internalItems = people.map(p => {
-        const general = p.requests.some(r => r.period === period && r.department_key.endsWith(":参加のみ"));
-        return { time: entryOf(p, period)[field] || "時刻未定", name: p.name+'<span class="muted">'+denokaiLabel(p.denokai_name)+'</span>', type: general ? "一般" : "スタッフ" };
+        const general = p.requests.some(r => r.period === period && isParticipationOnlyRequest(r));
+        return { time: entryOf(p, period)[field] || "時刻未定", name: escapeText(p.name)+'<span class="muted">'+denokaiLabel(p.denokai_name)+'</span>', type: general ? "一般" : "スタッフ" };
       });
       const externalField = period === "previous_day" ? "previous_shuttle" : "event_shuttle";
       const transportField = period === "previous_day" ? "previous_transport" : "event_transport";
@@ -2228,7 +2591,7 @@ function appHtml() {
       dayModes = { previous_day: "", event_day: "" };
       p.entries.forEach(e => entries[e.period] = { ...entries[e.period], ...e, participates: !!e.participates });
       p.requests.forEach(r => {
-        if (r.department_key.endsWith(":参加のみ")) dayModes[r.period] = "general";
+        if (isParticipationOnlyRequest(r)) dayModes[r.period] = "general";
       });
       ["previous_day", "event_day"].forEach(period => {
         if (entries[period].participates && !dayModes[period]) dayModes[period] = "staff";
@@ -2287,7 +2650,7 @@ function appHtml() {
       const undecided = period === "previous_day" || period === "event_day" ? undecidedBlock(period) : "";
       $("preview").innerHTML = rows ? '<div class="table-wrap compact-table"><table><thead><tr><th class="medium">部署</th><th class="medium">責任者</th><th>希望者・スタッフ</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+undecided : '<div class="muted">該当なし</div>'+undecided;
       document.querySelectorAll("[data-lead-period]").forEach(input => input.addEventListener("change", saveLeadInput));
-      document.querySelectorAll("[data-staff-period]").forEach(input => input.addEventListener("change", saveStaffInput));
+      document.querySelectorAll("[data-staff-members], [data-staff-note]").forEach(input => input.addEventListener("change", saveStaffInput));
     }
 
     function renderEventRolesHeader() {
@@ -2310,11 +2673,15 @@ function appHtml() {
 
     function deptPreviewRow(period, d) {
       const rows = [];
-      participants.forEach(p => p.requests.filter(r => r.period === period && r.department_key === d.key).forEach(r => rows.push(p.name+denokaiLabel(p.denokai_name)+(r.option1 ? '：'+r.option1 : '')+(r.option2 ? ' / '+r.option2 : '')+(r.note ? '：'+r.note : ''))));
+      participants.forEach(p => p.requests.filter(r => r.period === period && r.department_key === d.key).forEach(r => rows.push(participantDisplayNameText(p)+(r.option1 ? '：'+r.option1 : '')+(r.option2 ? ' / '+r.option2 : '')+(r.note ? '：'+r.note : ''))));
       const lead = departmentLeads[period + ":" + d.key] || "";
-      const leadInput = '<input class="lead-input" data-lead-period="'+period+'" data-lead-key="'+d.key+'" value="'+lead+'" placeholder="責任者">';
-      const staffValue = staffAssignments[period + ":" + d.key] !== undefined ? staffAssignments[period + ":" + d.key] : rows.join("、");
-      const staffInput = '<textarea class="staff-cell-input" data-staff-period="'+period+'" data-staff-key="'+d.key+'">'+escapeText(staffValue)+'</textarea>';
+      const leadInput = '<input class="lead-input" data-lead-period="'+period+'" data-lead-key="'+d.key+'" value="'+escapeAttr(lead)+'" placeholder="責任者">';
+      const key = period + ":" + d.key;
+      const saved = staffAssignments[key];
+      const suggestedIds = participants.filter(p => p.requests.some(r => r.period === period && r.department_key === d.key)).map(p => Number(p.id));
+      const memberIds = saved ? saved.participant_ids.map(Number) : suggestedIds;
+      const options = participants.map(p => '<option value="'+p.id+'"'+(memberIds.includes(Number(p.id)) ? ' selected' : '')+'>'+escapeText(participantDisplayNameText(p))+'</option>').join("");
+      const staffInput = '<select multiple size="2" class="staff-members-input" data-staff-members data-staff-period="'+period+'" data-staff-key="'+d.key+'">'+options+'</select><textarea class="staff-cell-input" rows="1" data-staff-note data-staff-period="'+period+'" data-staff-key="'+d.key+'" placeholder="補足">'+escapeText(saved?.note || "")+'</textarea>';
       return '<tr><td><b>'+d.label+'</b></td><td>'+leadInput+'</td><td>'+staffInput+'</td></tr>';
     }
 
@@ -2328,23 +2695,26 @@ function appHtml() {
 
     async function saveStaffInput(e) {
       const input = e.target;
-      const body = { period: input.dataset.staffPeriod, department_key: input.dataset.staffKey, names: input.value };
+      const period = input.dataset.staffPeriod;
+      const departmentKey = input.dataset.staffKey;
+      const members = document.querySelector('[data-staff-members][data-staff-period="'+CSS.escape(period)+'"][data-staff-key="'+CSS.escape(departmentKey)+'"]');
+      const note = document.querySelector('[data-staff-note][data-staff-period="'+CSS.escape(period)+'"][data-staff-key="'+CSS.escape(departmentKey)+'"]');
+      const body = { period, department_key: departmentKey, participant_ids: [...members.selectedOptions].map(option => Number(option.value)), note: note.value };
       const res = await fetch("/api/staff-assignments", { method:"POST", headers:{ "content-type":"application/json" }, body: JSON.stringify(body) });
       if (!res.ok) return alert("スタッフ欄を保存できませんでした");
-      staffAssignments[body.period + ":" + body.department_key] = body.names;
+      staffAssignments[body.period + ":" + body.department_key] = { participant_ids: body.participant_ids, note: body.note };
     }
 
     function renderSpecialPreview(label) {
       const rows = [];
-      participants.forEach(p => p.requests.filter(r => r.department_key.endsWith(":"+label)).forEach(r => rows.push('<tr><td>'+(jp[r.period] || r.period)+'</td><td>'+p.name+'</td><td>'+denokaiLabel(p.denokai_name)+'</td><td>'+(r.option1 || "")+'</td><td>'+(r.option2 || "")+'</td></tr>')));
+      participants.forEach(p => p.requests.filter(r => isDepartmentKeyForLabel(r.department_key, label)).forEach(r => rows.push('<tr><td>'+escapeText(jp[r.period] || r.period)+'</td><td>'+escapeText(p.name)+'</td><td>'+denokaiLabel(p.denokai_name)+'</td><td>'+escapeText(r.option1 || "")+'</td><td>'+escapeText(r.option2 || "")+'</td></tr>')));
       $("preview").innerHTML = rows.length ? '<div class="table-wrap"><table><thead><tr><th>時期</th><th>氏名</th><th>伝道会</th><th>壇</th><th>役目</th></tr></thead><tbody>'+rows.join("")+'</tbody></table></div>' : '<div class="muted">該当なし</div>';
     }
 
     function undecidedBlock(period) {
       const rows = [];
-      participants.forEach(p => p.requests.filter(r => r.period === period && r.department_key.endsWith(":未定")).forEach(() => {
-        const displayName = p.name+denokaiLabel(p.denokai_name);
-        rows.push('<tr><td><button type="button" class="copy-name" data-copy="'+escapeAttr(displayName)+'">'+displayName+'</button></td><td class="actions"><button type="button" class="secondary" data-clear-undecided="'+p.id+'" data-clear-period="'+period+'">解除</button></td></tr>');
+      participants.forEach(p => p.requests.filter(r => r.period === period && isUndecidedRequest(r)).forEach(() => {
+        rows.push('<tr><td><button type="button" class="copy-name" data-copy="'+escapeAttr(participantDisplayNameText(p))+'">'+participantDisplayNameHtml(p)+'</button></td><td class="actions"><button type="button" class="secondary" data-clear-undecided="'+p.id+'" data-clear-period="'+period+'">解除</button></td></tr>');
       }));
       if (!rows.length) return '<h3>未定</h3><div class="muted">該当なし</div>';
       return '<h3>未定</h3><div class="table-wrap compact-table"><table><thead><tr><th>氏名</th><th class="narrow">操作</th></tr></thead><tbody>'+rows.join("")+'</tbody></table></div>';
@@ -2363,7 +2733,8 @@ function appHtml() {
 
     function renderNariStaffStandalone() {
       $("nariStaffStandalone").innerHTML = nariStaffTableHtml();
-      document.querySelectorAll("[data-nari-period]").forEach(input => input.addEventListener("change", saveNariInput));
+      document.querySelectorAll("[data-nari-note]").forEach(input => input.addEventListener("change", saveNariNote));
+      document.querySelectorAll("[data-nari-add]").forEach(select => select.addEventListener("change", addNariMember));
     }
 
     function nariStaffTableHtml() {
@@ -2380,49 +2751,78 @@ function appHtml() {
 
     function nariPeople(altar, role, periodFilter = "") {
       const names = [];
-      participants.forEach(p => p.requests.filter(r => r.department_key.endsWith(":鳴り護摩")).forEach(r => {
+      participants.forEach(p => p.requests.filter(isNariRequest).forEach(r => {
         if (periodFilter && r.period !== periodFilter) return;
         const altarOk = r.option1 === altar;
         const roleValues = String(r.option2 || "").split(" / ");
         const roleOk = roleValues.includes(role);
-        if (altarOk && roleOk) names.push(p.name+' <span class="muted">'+denokaiLabel(p.denokai_name)+'</span>');
+        if (altarOk && roleOk) names.push(escapeText(p.name)+' <span class="muted">'+denokaiLabel(p.denokai_name)+'</span>');
       }));
       return '<td>'+names.join("、")+'</td>';
     }
 
-    function nariCell(altar, role, period) {
+    function nariAssignmentFor(period, altar, role) {
       const key = period + ":" + altar + ":" + role;
-      const saved = nariAssignments[key];
-      const value = saved !== undefined ? saved : nariAutoNames(altar, role, period);
-      return '<td><textarea class="nari-cell-input" data-nari-period="'+period+'" data-nari-altar="'+altar+'" data-nari-role="'+role+'">'+escapeText(value)+'</textarea></td>';
+      return nariAssignments[key];
     }
 
-    function nariAutoNames(altar, role, periodFilter = "") {
-      const names = [];
-      participants.forEach(p => p.requests.filter(r => r.department_key.endsWith(":鳴り護摩")).forEach(r => {
-        if (periodFilter && r.period !== periodFilter) return;
+    function nariSuggestedMemberIds(altar, role, period) {
+      const ids = new Set();
+      participants.forEach(p => p.requests.filter(r => r.period === period && isNariRequest(r)).forEach(r => {
         const roleValues = String(r.option2 || "").split(" / ");
-        if (r.option1 === altar && roleValues.includes(role)) names.push(p.name+denokaiLabel(p.denokai_name));
+        if (r.option1 === altar && roleValues.includes(role)) ids.add(Number(p.id));
       }));
-      return names.join("、");
+      return [...ids];
     }
 
-    async function saveNariInput(e) {
-      const input = e.target;
-      const body = { period: input.dataset.nariPeriod, altar: input.dataset.nariAltar, role: input.dataset.nariRole, names: input.value };
+    function nariCell(altar, role, period) {
+      const saved = nariAssignmentFor(period, altar, role);
+      const memberIds = saved ? saved.participant_ids : nariSuggestedMemberIds(altar, role, period);
+      const selected = participants.filter(p => memberIds.includes(Number(p.id)));
+      const available = participants.filter(p => !memberIds.includes(Number(p.id)));
+      const members = selected.map(p => '<span class="nari-member">'+participantDisplayNameHtml(p)+'<button type="button" class="nari-member-remove" title="割当から外す" aria-label="'+escapeAttr(participantDisplayNameText(p))+'を外す" data-nari-remove="'+p.id+'" data-nari-period="'+period+'" data-nari-altar="'+altar+'" data-nari-role="'+role+'">×</button></span>').join("");
+      const options = available.map(p => '<option value="'+p.id+'">'+escapeText(participantDisplayNameText(p))+'</option>').join("");
+      return '<td><div class="nari-cell">'+(members ? '<div class="nari-members">'+members+'</div>' : '')+'<select class="nari-member-add" data-nari-add data-nari-period="'+period+'" data-nari-altar="'+altar+'" data-nari-role="'+role+'"><option value="">参加者を追加</option>'+options+'</select><textarea class="nari-note" data-nari-note data-nari-period="'+period+'" data-nari-altar="'+altar+'" data-nari-role="'+role+'" placeholder="補足">'+escapeText(saved?.note || "")+'</textarea></div></td>';
+    }
+
+    async function saveNariAssignment(period, altar, role, participantIds, note) {
+      const body = { period, altar, role, participant_ids: participantIds, note };
       const res = await fetch("/api/nari-assignments", { method:"POST", headers:{ "content-type":"application/json" }, body: JSON.stringify(body) });
       if (!res.ok) return alert("鳴り護摩スタッフ表を保存できませんでした");
-      nariAssignments[body.period + ":" + body.altar + ":" + body.role] = body.names;
+      nariAssignments[period + ":" + altar + ":" + role] = { participant_ids: participantIds, note };
       await loadList();
+      renderNariStaffStandalone();
+      renderPreview(activePreviewPeriod());
+    }
+
+    function addNariMember(e) {
+      const select = e.target;
+      const participantId = Number(select.value || 0);
+      if (!participantId) return;
+      const period = select.dataset.nariPeriod;
+      const altar = select.dataset.nariAltar;
+      const role = select.dataset.nariRole;
+      const saved = nariAssignmentFor(period, altar, role);
+      const memberIds = saved ? saved.participant_ids : nariSuggestedMemberIds(altar, role, period);
+      saveNariAssignment(period, altar, role, [...new Set([...memberIds, participantId])], saved?.note || "");
+    }
+
+    function saveNariNote(e) {
+      const input = e.target;
+      const period = input.dataset.nariPeriod;
+      const altar = input.dataset.nariAltar;
+      const role = input.dataset.nariRole;
+      const saved = nariAssignmentFor(period, altar, role);
+      const memberIds = saved ? saved.participant_ids : nariSuggestedMemberIds(altar, role, period);
+      saveNariAssignment(period, altar, role, memberIds, input.value);
     }
 
     function nariHopeBlock(period) {
       const rows = [];
-      participants.forEach(p => p.requests.filter(r => r.period === period && r.department_key.endsWith(":鳴り護摩")).forEach(r => {
+      participants.forEach(p => p.requests.filter(r => r.period === period && isNariRequest(r)).forEach(r => {
         const roleValues = String(r.option2 || "").split(" / ");
         if (r.option1 === "どれでも可" || roleValues.includes("どれでも可")) {
-          const displayName = p.name+denokaiLabel(p.denokai_name);
-          rows.push('<tr><td><button type="button" class="copy-name" data-copy="'+escapeAttr(displayName)+'">'+displayName+'</button></td><td>'+(r.option1 || "")+'</td><td>'+(r.option2 || "")+'</td></tr>');
+          rows.push('<tr><td><button type="button" class="copy-name" data-copy="'+escapeAttr(participantDisplayNameText(p))+'">'+participantDisplayNameHtml(p)+'</button></td><td>'+escapeText(r.option1 || "")+'</td><td>'+escapeText(r.option2 || "")+'</td></tr>');
         }
       }));
       if (!rows.length) return '<h3>鳴り護摩希望者</h3><div class="muted">該当なし</div>';
@@ -2451,6 +2851,15 @@ function appHtml() {
       if (button) copyText(button.dataset.copy || "");
       const clearButton = e.target.closest("[data-clear-undecided]");
       if (clearButton) clearUndecidedAction(clearButton.dataset.clearUndecided, clearButton.dataset.clearPeriod);
+      const nariRemove = e.target.closest("[data-nari-remove]");
+      if (nariRemove) {
+        const period = nariRemove.dataset.nariPeriod;
+        const altar = nariRemove.dataset.nariAltar;
+        const role = nariRemove.dataset.nariRole;
+        const saved = nariAssignmentFor(period, altar, role);
+        const memberIds = saved ? saved.participant_ids : nariSuggestedMemberIds(altar, role, period);
+        saveNariAssignment(period, altar, role, memberIds.filter(id => id !== Number(nariRemove.dataset.nariRemove)), saved?.note || "");
+      }
     });
 
     document.addEventListener("focusin", e => {
@@ -2484,7 +2893,10 @@ export default {
       "/report"
     ]);
     if (appPaths.has(url.pathname)) return new Response(appHtml(), { headers: { "content-type": "text/html; charset=utf-8" } });
+    if (url.pathname === "/api/pdf" && request.method === "POST") return createPdf(request, env, appPaths);
     if (url.pathname === "/api/master") return json(await getMaster(env.DB));
+    if (url.pathname === "/api/master-sync/status" && request.method === "GET") return masterSyncStatus(env.DB);
+    if (url.pathname === "/api/master-sync" && request.method === "POST") return syncMasterFellowships(env.DB, env);
     if (url.pathname === "/api/external-counts" && request.method === "GET") return listExternalCounts(env.DB);
     if (url.pathname === "/api/external-counts" && request.method === "POST") return saveExternalCounts(env.DB, await readBody(request));
     if (url.pathname === "/api/aggregation-entries" && request.method === "GET") return listAggregationEntries(env.DB);
