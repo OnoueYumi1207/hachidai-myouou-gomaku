@@ -1,0 +1,202 @@
+erDiagram
+  DENOKAI {
+    INTEGER id PK
+    TEXT name UK
+    INTEGER sort_order
+    INTEGER master_fellowship_id UK
+    TEXT code
+    TEXT master_name
+    TEXT short_name
+    INTEGER active
+    TEXT master_updated_at
+  }
+
+  OSYSTEM_MASTERS_FELLOWSHIPS {
+    INTEGER id PK
+    TEXT code UK
+    TEXT name
+    TEXT short_name
+    INTEGER active
+    INTEGER sort_order
+    TEXT updated_at
+  }
+
+  PARTICIPANTS {
+    INTEGER id PK
+    INTEGER denokai_id FK
+    TEXT name
+    INTEGER executive_committee
+    TEXT created_at
+    TEXT updated_at
+  }
+
+  PARTICIPANT_PERIOD_ENTRIES {
+    INTEGER id PK
+    INTEGER participant_id FK
+    TEXT period UK
+    INTEGER participates
+    TEXT previous_lunch
+    TEXT previous_dinner
+    TEXT event_breakfast
+    INTEGER event_lunch_count
+    INTEGER sendan_tea_count
+    TEXT hotel_name
+    TEXT transport
+    INTEGER shuttle_outbound
+    TEXT shuttle_outbound_station
+    TEXT shuttle_outbound_time_label
+    INTEGER shuttle_return
+    TEXT shuttle_return_station
+    TEXT shuttle_return_time_label
+    TEXT car_role
+    TEXT parking_place
+    TEXT created_at
+    TEXT updated_at
+  }
+
+  DEPARTMENT_REQUESTS {
+    INTEGER id PK
+    INTEGER participant_id FK
+    TEXT period
+    TEXT department_key
+    TEXT option1
+    TEXT option2
+    TEXT note
+    TEXT created_at
+  }
+
+  DEPARTMENT_LEADS {
+    INTEGER id PK
+    TEXT period UK
+    TEXT department_key UK
+    TEXT overseer_name
+    TEXT leader_name
+    TEXT updated_at
+  }
+
+  EVENT_ROLES {
+    INTEGER id PK
+    TEXT role_name
+    TEXT person_name
+    INTEGER sort_order
+  }
+
+  EXTERNAL_COUNTS {
+    TEXT item_key PK
+    INTEGER count
+    TEXT updated_at
+  }
+
+  EXTERNAL_TEXTS {
+    TEXT item_key PK
+    TEXT value
+    TEXT updated_at
+  }
+
+  EXTERNAL_PARTICIPATION {
+    INTEGER id PK
+    TEXT seiin_name
+    TEXT denokai_name
+    INTEGER previous_participants
+    INTEGER previous_breakfast
+    INTEGER previous_lunch
+    INTEGER previous_dinner
+    INTEGER previous_shuttle
+    TEXT previous_transport
+    TEXT previous_outbound_time_label
+    TEXT previous_return_time_label
+    INTEGER event_participants
+    INTEGER event_breakfast
+    INTEGER event_lunch_count
+    INTEGER sendan_tea_count
+    INTEGER event_shuttle
+    TEXT event_transport
+    TEXT event_outbound_time_label
+    TEXT event_return_time_label
+    TEXT created_at
+    TEXT updated_at
+  }
+
+  NARI_ASSIGNMENTS {
+    TEXT period PK
+    TEXT altar PK
+    TEXT role PK
+    TEXT names
+    TEXT note
+    TEXT updated_at
+  }
+
+  NARI_ASSIGNMENT_MEMBERS {
+    TEXT period PK,FK
+    TEXT altar PK,FK
+    TEXT role PK,FK
+    INTEGER participant_id PK,FK
+  }
+
+  STAFF_ASSIGNMENTS {
+    TEXT period PK
+    TEXT department_key PK
+    TEXT names
+    TEXT note
+    TEXT updated_at
+  }
+
+  STAFF_ASSIGNMENT_MEMBERS {
+    TEXT period PK,FK
+    TEXT department_key PK,FK
+    INTEGER participant_id PK,FK
+  }
+
+  AGGREGATION_ENTRIES {
+    INTEGER denokai_id PK,FK
+    TEXT item_key PK
+    INTEGER value
+    TEXT updated_at
+  }
+
+  ARRANGEMENTS {
+    INTEGER id PK
+    TEXT category
+    TEXT kind
+    TEXT destination
+    TEXT handler
+    TEXT arranged_on
+    TEXT due_on
+    TEXT received_on
+    TEXT status
+    TEXT memo
+    INTEGER sort_order
+    TEXT updated_at
+  }
+
+  ARRANGEMENT_DETAILS {
+    INTEGER id PK
+    INTEGER arrangement_id FK
+    TEXT name
+    INTEGER quantity
+    INTEGER quantity_500ml
+    INTEGER quantity_izumi
+    TEXT unit
+    TEXT handler
+    TEXT memo
+    INTEGER sort_order
+    TEXT updated_at
+  }
+
+  DENOKAI ||--o{ PARTICIPANTS : has
+  OSYSTEM_MASTERS_FELLOWSHIPS o|--o| DENOKAI : syncs
+  PARTICIPANTS ||--o{ PARTICIPANT_PERIOD_ENTRIES : has
+  PARTICIPANTS ||--o{ DEPARTMENT_REQUESTS : requests
+  PARTICIPANTS ||--o{ NARI_ASSIGNMENT_MEMBERS : assigned
+  NARI_ASSIGNMENTS ||--o{ NARI_ASSIGNMENT_MEMBERS : has
+  PARTICIPANTS ||--o{ STAFF_ASSIGNMENT_MEMBERS : assigned
+  STAFF_ASSIGNMENTS ||--o{ STAFF_ASSIGNMENT_MEMBERS : has
+  DENOKAI ||--o{ AGGREGATION_ENTRIES : reports
+  ARRANGEMENTS ||--o{ ARRANGEMENT_DETAILS : has
+
+  %% Logical references backed by src/master.ts, not DB foreign keys:
+  %% DEPARTMENT_REQUESTS.department_key -> master.departments.key
+  %% DEPARTMENT_LEADS.department_key -> master.departments.key
+  %% STAFF_ASSIGNMENTS.department_key -> master.departments.key
+  %% period values -> preparation / previous_day / event_day / after
+  %% OSYSTEM_MASTERS_FELLOWSHIPS is in the external osystem-masters D1.
