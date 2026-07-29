@@ -82,7 +82,9 @@
 
 フォーム表示のたびに `osystem-masters` へ HTTP リクエストする方式にはしない。通信失敗で参加入力が止まらず、参加者テーブルからローカル FK を維持できるよう、`hachidai` 側の D1 を同期キャッシュにする。
 
-`osystem-masters` は `GET /api/fellowships` と `GET /api/master-meta` を提供する。`hachidai` は service binding `MASTERS` 経由で `GET /api/fellowships` を取得し、`POST /api/master-sync` でローカル `denokai` を更新する。
+`osystem-masters` は `GET /api/fellowships` と `GET /api/master-meta` を提供する。`hachidai` は `MASTERS_API_URL` に設定した公開 API から `GET /api/fellowships` を取得し、`POST /api/master-sync` でローカル `denokai` を更新する。
+
+service binding は対象 Worker が同一 Cloudflare アカウントにある場合だけ使える。そのため、テスト環境と本番環境で別アカウントを使う消費アプリは、正本である `https://osystem-masters.kusanaginoturugi.workers.dev` の読み取り API を HTTPS で取得する。同期先は各環境のローカル D1 なので、入力画面の可用性は維持される。
 
 ### 伝道会同期の設計
 
@@ -114,7 +116,7 @@
 
 1. `osystem-masters` に読み取り API を追加した。
 2. `0015_master_fellowships_sync.sql` で `denokai` に同期用カラムを追加し、既存9件を共通マスタIDへ対応付けた。
-3. hachidai に `MASTERS` service binding と同期エンドポイントを追加した。
+3. hachidai に `MASTERS_API_URL` と同期エンドポイントを追加した。
 
 次は同期APIを管理画面操作へ結び付けるか、認証導入後の管理操作として残すかを決める。動作を確認してから、鳴り護摩・スタッフ表の参加者割当を中間テーブルへ移す。
 
@@ -441,7 +443,7 @@ Browser Run の呼び出しに失敗した場合は、従来どおりブラウ�
 ## 作業記録
 
 - ブランチ: `docs/system-analysis-followups`
-- 実施内容: システム分析・ERD、共通伝道会マスタ同期、参加者 ID による鳴り護摩/スタッフ割当、一覧画面の横幅改善、Browser Run PDF 出力
+- 実施内容: システム分析・ERD、公開 API による共通伝道会マスタ同期、参加者 ID による鳴り護摩/スタッフ割当、一覧画面の横幅改善、Browser Run PDF 出力
 - Cloudflare 検証環境で Hachidai と `osystem-masters` の連携を確認済み
 
 ## 引き継ぎ

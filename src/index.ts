@@ -1,6 +1,6 @@
 import { departments, EVENT_DAY, EVENT_NAME, externalSeiinGroups, groups, periods, PREVIOUS_DAY, type PeriodKey } from "./master";
 
-type Env = { DB: D1Database; MASTERS: Fetcher; BROWSER: BrowserRun };
+type Env = { DB: D1Database; MASTERS_API_URL: string; BROWSER: BrowserRun };
 
 type Fellowship = {
   id: number;
@@ -124,7 +124,8 @@ function isFellowship(value: unknown): value is Fellowship {
 }
 
 async function fetchMasterFellowships(env: Env) {
-  const response = await env.MASTERS.fetch("https://osystem-masters/api/fellowships");
+  const masterApiUrl = new URL("/api/fellowships", env.MASTERS_API_URL).toString();
+  const response = await fetch(masterApiUrl);
   if (!response.ok) throw new Error(`共通マスタの取得に失敗しました (${response.status})`);
   const body = await response.json() as { fellowships?: unknown };
   if (!Array.isArray(body.fellowships) || !body.fellowships.every(isFellowship)) {

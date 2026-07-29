@@ -10,12 +10,9 @@
       "database_id": "1e7eafc7-cd2c-486d-a494-21eacf8c6d3c"
     }
   ],
-  "services": [
-    {
-      "binding": "MASTERS",
-      "service": "osystem-masters"
-    }
-  ],
+  "vars": {
+    "MASTERS_API_URL": "https://osystem-masters.kusanaginoturugi.workers.dev"
+  },
   "browser": {
     "binding": "BROWSER"
   }
