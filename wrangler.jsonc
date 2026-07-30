@@ -9,14 +9,5 @@
       "database_name": "hachidai-gomaku-32",
       "database_id": "1e7eafc7-cd2c-486d-a494-21eacf8c6d3c"
     }
-  ],
-  "services": [
-    {
-      "binding": "MASTERS",
-      "service": "osystem-masters"
-    }
-  ],
-  "browser": {
-    "binding": "BROWSER"
-  }
+  ]
 }
